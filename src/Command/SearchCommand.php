@@ -14,7 +14,7 @@ use Symfony\Component\Console\Output\OutputInterface;
 #[AsCommand(name: "app:search", description: "Search the index")]
 class SearchCommand extends Command
 {
-    // Vocabulary for fake headlines
+    // Ordered most common -> rarest (the generator picks from the start far more often)
     private const WORDS = [
         "bitcoin",
         "ethereum",
@@ -65,7 +65,7 @@ class SearchCommand extends Command
     {
         $this->addArgument("query", InputArgument::REQUIRED)
             ->addOption("docs", null, InputOption::VALUE_REQUIRED, "How many docs to generate", 100000)
-            ->addOption("limit", null, InputOption::VALUE_REQUIRED, "How many top results to show", 10); // NEW
+            ->addOption("limit", null, InputOption::VALUE_REQUIRED, "How many top results to show", 10);
     }
 
     protected function execute(InputInterface $input, OutputInterface $output): int
@@ -82,7 +82,7 @@ class SearchCommand extends Command
 
         // 2. Search with the index
         $start = hrtime(true);
-        $data = $this->index->search($query, (int) $input->getOption("limit")); // NEW: returns total + top results
+        $data = $this->index->search($query, (int) $input->getOption("limit"));
         $indexMs = (hrtime(true) - $start) / 1e6;
 
         // 3. Brute force: read EVERY doc, like SQL LIKE '%...%' does
@@ -91,12 +91,11 @@ class SearchCommand extends Command
         $scanMs = (hrtime(true) - $start) / 1e6;
 
         foreach ($data["results"] as $r) {
-            // NEW: already only the top results
             $output->writeln("#{$r["id"]}  ({$r["score"]})  {$r["text"]}");
         }
         $output->writeln("");
         $output->writeln(sprintf("Docs:        %d (index built in %.0f ms)", count($docs), $buildMs));
-        $output->writeln(sprintf("Index:       %d results in %.4f ms", $data["total"], $indexMs)); // NEW: total
+        $output->writeln(sprintf("Index:       %d results in %.4f ms", $data["total"], $indexMs));
         $output->writeln(sprintf("Brute force: %d results in %.4f ms", $scanCount, $scanMs));
         $output->writeln(sprintf("Index is %.0fx faster", $scanMs / max($indexMs, 0.0001)));
 
@@ -107,11 +106,14 @@ class SearchCommand extends Command
     private function generateDocs(int $count): array
     {
         mt_srand(42);
+        $last = count(self::WORDS) - 1;
         $docs = [];
         for ($id = 1; $id <= $count; $id++) {
             $words = [];
             for ($i = 0, $n = mt_rand(6, 10); $i < $n; $i++) {
-                $words[] = self::WORDS[mt_rand(0, count(self::WORDS) - 1)];
+                // NEW: a random 0..1 number cubed piles up near 0, so early words win far more often (Zipf-like)
+                $r = (mt_rand() / mt_getrandmax()) ** 3;
+                $words[] = self::WORDS[min($last, (int) ($r * count(self::WORDS)))];
             }
             $docs[$id] = ucfirst(implode(" ", $words));
         }
