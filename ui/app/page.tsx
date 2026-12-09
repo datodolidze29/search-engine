@@ -6,6 +6,7 @@ type Result = { id: number; text: string; score: number };
 type SearchResponse = {
     total: number;
     terms: string[];
+    didYouMean: string | null; // NEW
     results: Result[];
     searchMs: number;
     buildMs: number;
@@ -17,9 +18,9 @@ const API = process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:8001";
 function Highlight({ text, terms }: { text: string; terms: string[] }) {
     if (terms.length === 0) return <>{text}</>;
 
-    const escaped = terms.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")); // regex-safe
+    const escaped = terms.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
     const re = new RegExp(`(?<![\\p{L}\\p{N}])(${escaped.join("|")})(?![\\p{L}\\p{N}])`, "giu");
-    const parts = text.split(re); // capture group: odd indexes are the matches
+    const parts = text.split(re);
 
     return (
         <>
@@ -49,7 +50,7 @@ export default function Home() {
 
         const controller = new AbortController();
 
-        // DEBOUNCE: wait 200 ms after the last keystroke; typing "bitcoin" = 1 request, not 7
+        // DEBOUNCE: wait 200 ms after the last keystroke
         const timer = setTimeout(async () => {
             setLoading(true);
             const t0 = performance.now();
@@ -62,15 +63,13 @@ export default function Home() {
                 setRoundTripMs(performance.now() - t0);
                 setError(null);
             } catch (e) {
-                if (e instanceof DOMException && e.name === "AbortError") return; // we cancelled it on purpose
+                if (e instanceof DOMException && e.name === "AbortError") return;
                 setError(e instanceof Error ? e.message : "Search failed");
             } finally {
                 if (!controller.signal.aborted) setLoading(false);
             }
         }, 200);
 
-        // On the next keystroke: cancel the timer AND any request still in flight,
-        // so a slow old response can never overwrite a newer one
         return () => {
             clearTimeout(timer);
             controller.abort();
@@ -78,7 +77,7 @@ export default function Home() {
     }, [query]);
 
     const hasQuery = query.trim() !== "";
-    const visible = hasQuery ? data : null; // derived instead of setData(null), so no setState in the effect body
+    const visible = hasQuery ? data : null;
 
     return (
         <main className="min-h-screen bg-[#0b0e11] px-4 py-16 text-zinc-200">
@@ -91,7 +90,7 @@ export default function Home() {
                     autoFocus
                     value={query}
                     onChange={(e) => setQuery(e.target.value)}
-                    placeholder="Try: bitcoin token"
+                    placeholder="Try: bitcon tokn"
                     className="w-full rounded-lg border border-white/10 bg-[#12161c] px-4 py-3 text-lg outline-none placeholder:text-zinc-600 focus:border-amber-400/50"
                 />
 
@@ -105,6 +104,19 @@ export default function Home() {
                         </>
                     )}
                 </div>
+
+                {/* NEW: like Google's "Showing results for ..." */}
+                {visible?.didYouMean && (
+                    <p className="mt-3 text-sm text-zinc-400">
+                        Showing results for{" "}
+                        <button
+                            onClick={() => setQuery(visible.didYouMean ?? "")}
+                            className="font-semibold italic text-amber-300 hover:underline"
+                        >
+                            {visible.didYouMean}
+                        </button>
+                    </p>
+                )}
 
                 <ul className="mt-4 space-y-2">
                     {visible?.results.map((r) => (

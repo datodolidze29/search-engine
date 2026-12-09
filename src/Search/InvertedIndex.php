@@ -4,9 +4,9 @@ namespace App\Search;
 
 final class InvertedIndex
 {
-    // NEW: the standard BM25 settings used by Elasticsearch and Lucene
-    private const K1 = 1.2; // saturation: how quickly extra repeats stop mattering
-    private const B = 0.75; // length normalization: 0 = ignore length, 1 = full effect
+    private const K1 = 1.2;
+    private const B = 0.75;
+    private const MAX_EXPANSIONS = 20;
 
     /** word => [docId => how many times the word appears in that doc] */
     private array $index = [];
@@ -14,11 +14,13 @@ final class InvertedIndex
     /** docId => original text */
     private array $docs = [];
 
-    /** NEW: docId => number of words in that doc */
+    /** docId => number of words in that doc */
     private array $lengths = [];
 
-    /** NEW: sum of all doc lengths, to get the average cheaply */
     private int $totalLength = 0;
+
+    /** Every distinct word, sorted A-Z */
+    private ?array $vocab = null;
 
     public function __construct(private Tokenizer $tokenizer) {}
 
@@ -27,15 +29,16 @@ final class InvertedIndex
         $this->docs[$id] = $text;
         $words = $this->tokenizer->tokenize($text);
 
-        $this->lengths[$id] = count($words); // NEW
-        $this->totalLength += count($words); // NEW
+        $this->lengths[$id] = count($words);
+        $this->totalLength += count($words);
 
         foreach ($words as $word) {
             $this->index[$word][$id] = ($this->index[$word][$id] ?? 0) + 1;
         }
+
+        $this->vocab = null;
     }
 
-    /** NEW: BM25's IDF, with +1 inside the log so it never goes negative */
     private function idf(string $word): float
     {
         $n = count($this->docs);
@@ -43,45 +46,163 @@ final class InvertedIndex
         return log(1 + ($n - $df + 0.5) / ($df + 0.5));
     }
 
-    /** Returns ['total' => all matches, 'results' => only the best $limit] */
+    private function vocabulary(): array
+    {
+        if ($this->vocab === null) {
+            $this->vocab = array_map("strval", array_keys($this->index));
+            sort($this->vocab, SORT_STRING);
+        }
+        return $this->vocab;
+    }
+
+    /** "bitc" -> ["bitcoin"]: binary search for the start, then the most common matches */
+    private function expandPrefix(string $prefix): array
+    {
+        $vocab = $this->vocabulary();
+
+        $lo = 0;
+        $hi = count($vocab);
+        while ($lo < $hi) {
+            $mid = intdiv($lo + $hi, 2);
+            if (strcmp($vocab[$mid], $prefix) < 0) {
+                $lo = $mid + 1;
+            } else {
+                $hi = $mid;
+            }
+        }
+
+        $matches = [];
+        for ($i = $lo; $i < count($vocab) && str_starts_with($vocab[$i], $prefix); $i++) {
+            $matches[] = $vocab[$i];
+        }
+
+        usort($matches, fn($a, $b) => count($this->index[$b]) <=> count($this->index[$a]));
+        return array_slice($matches, 0, self::MAX_EXPANSIONS);
+    }
+
+    /** Closest known word by edit distance; ties go to the more common word */
+    private function correct(string $word): ?string
+    {
+        $maxDistance = strlen($word) <= 4 ? 1 : 2;
+
+        $best = null;
+        $bestDistance = PHP_INT_MAX;
+        $bestDf = 0;
+
+        foreach ($this->vocabulary() as $candidate) {
+            if (abs(strlen($candidate) - strlen($word)) > $maxDistance) {
+                continue;
+            }
+
+            $distance = levenshtein($word, $candidate);
+            if ($distance > $maxDistance) {
+                continue;
+            }
+
+            $df = count($this->index[$candidate]);
+            if ($distance < $bestDistance || ($distance === $bestDistance && $df > $bestDf)) {
+                $best = $candidate;
+                $bestDistance = $distance;
+                $bestDf = $df;
+            }
+        }
+
+        return $best;
+    }
+
+    /** Returns total, best $limit results, the words searched, and a corrected query if we fixed typos */
     public function search(string $query, int $limit = 10): array
     {
+        $empty = ["total" => 0, "results" => [], "terms" => [], "didYouMean" => null];
+
         $words = array_values(array_unique($this->tokenizer->tokenize($query)));
         if (!$words) {
-            return ["total" => 0, "results" => []];
+            return $empty;
         }
 
-        // Rarest word first = shortest list to walk
-        usort($words, fn($a, $b) => count($this->index[$a] ?? []) <=> count($this->index[$b] ?? []));
+        $corrections = [];
+        $last = array_pop($words);
 
-        // Per-query constants, computed once
-        $idf = [];
+        // Finished words: exact match, or the closest correction
+        $groups = [];
         foreach ($words as $word) {
-            $idf[$word] = $this->idf($word);
+            if (!isset($this->index[$word])) {
+                $fixed = $this->correct($word);
+                if ($fixed === null) {
+                    return $empty;
+                }
+                $corrections[$word] = $fixed;
+                $word = $fixed;
+            }
+            $groups[] = [$word];
         }
-        $avgLength = $this->totalLength / max(1, count($this->docs)); // NEW
 
-        // 1. Walk only the rarest word's docs; check the others with isset
+        // Last word: prefix first; if nothing starts with it, treat it as a typo
+        $expanded = $this->expandPrefix($last);
+        if (!$expanded) {
+            $fixed = $this->correct($last);
+            if ($fixed === null) {
+                return $empty;
+            }
+            $corrections[$last] = $fixed;
+            $expanded = [$fixed];
+        }
+        $groups[] = $expanded;
+
+        $size = fn(array $group) => array_sum(array_map(fn($w) => count($this->index[$w]), $group));
+        usort($groups, fn($a, $b) => $size($a) <=> $size($b));
+
+        $terms = array_values(array_unique(array_merge(...$groups)));
+        $idf = [];
+        foreach ($terms as $term) {
+            $idf[$term] = $this->idf($term);
+        }
+        $avgLength = $this->totalLength / max(1, count($this->docs));
+
+        // 1. Candidates = every doc in the rarest group
+        if (count($groups[0]) === 1) {
+            // NEW: one word = reuse its existing list. PHP arrays are copy-on-write,
+            // so this costs nothing until someone modifies it (we never do)
+            $candidates = $this->index[$groups[0][0]];
+        } else {
+            // Several words (a prefix like "b"): merge their lists, keys remove duplicates
+            $candidates = [];
+            foreach ($groups[0] as $word) {
+                foreach ($this->index[$word] as $id => $_) {
+                    $candidates[$id] = true;
+                }
+            }
+        }
+
+        // 2. Keep candidates that hit every group (only keys are read, so values don't matter)
         $ids = [];
-        foreach ($this->index[$words[0]] ?? [] as $id => $_) {
-            foreach ($words as $word) {
-                if (!isset($this->index[$word][$id])) {
+        foreach ($candidates as $id => $_) {
+            foreach ($groups as $group) {
+                $hit = false;
+                foreach ($group as $word) {
+                    if (isset($this->index[$word][$id])) {
+                        $hit = true;
+                        break;
+                    }
+                }
+                if (!$hit) {
                     continue 2;
                 }
             }
             $ids[] = $id;
         }
 
-        // 2. BM25 score, keep only the best $limit in a min-heap
+        // 3. BM25, best $limit in a min-heap
         $heap = new \SplMinHeap();
         foreach ($ids as $id) {
-            // NEW: how long this doc is compared to an average one (once per doc, not per word)
             $norm = self::K1 * (1 - self::B + (self::B * $this->lengths[$id]) / $avgLength);
 
             $score = 0.0;
-            foreach ($words as $word) {
-                $tf = $this->index[$word][$id];
-                $score += ($idf[$word] * ($tf * (self::K1 + 1))) / ($tf + $norm); // NEW: BM25
+            foreach ($terms as $term) {
+                $tf = $this->index[$term][$id] ?? 0;
+                if ($tf > 0) {
+                    $score += ($idf[$term] * ($tf * (self::K1 + 1))) / ($tf + $norm);
+                }
             }
 
             if ($heap->count() < $limit) {
@@ -92,13 +213,21 @@ final class InvertedIndex
             }
         }
 
-        // 3. Empty the heap: weakest first, so reverse it
         $results = [];
         while (!$heap->isEmpty()) {
             [$score, $negId] = $heap->extract();
-            $results[] = ["id" => -$negId, "text" => $this->docs[-$negId], "score" => round($score, 3)]; // NEW: 3 decimals
+            $results[] = ["id" => -$negId, "text" => $this->docs[-$negId], "score" => round($score, 3)];
         }
 
-        return ["total" => count($ids), "results" => array_reverse($results)];
+        $didYouMean = $corrections
+            ? implode(" ", array_map(fn($w) => $corrections[$w] ?? $w, $this->tokenizer->tokenize($query)))
+            : null;
+
+        return [
+            "total" => count($ids),
+            "results" => array_reverse($results),
+            "terms" => $terms,
+            "didYouMean" => $didYouMean,
+        ];
     }
 }
