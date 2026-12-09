@@ -21,41 +21,51 @@ final class InvertedIndex
         }
     }
 
-    public function search(string $query): array
+    /** NEW: returns ['total' => all matches, 'results' => only the best $limit] */
+    public function search(string $query, int $limit = 10): array
     {
-        // NEW: array_unique so "bitcoin bitcoin" doesn't double-count
         $words = array_values(array_unique($this->tokenizer->tokenize($query)));
         if (!$words) {
-            return [];
+            return ["total" => 0, "results" => []]; // NEW shape
         }
 
-        // NEW: rarest word first = shortest list to walk
+        // Rarest word first = shortest list to walk
         usort($words, fn($a, $b) => count($this->index[$a] ?? []) <=> count($this->index[$b] ?? []));
 
-        // 1. Walk ONLY the rarest word's docs; check the other words with isset (O(1) hash lookup)   // NEW
+        // 1. Walk only the rarest word's docs; check the others with isset
         $ids = [];
         foreach ($this->index[$words[0]] ?? [] as $id => $_) {
             foreach ($words as $word) {
                 if (!isset($this->index[$word][$id])) {
-                    continue 2; // missing a word: skip to the next doc
+                    continue 2;
                 }
             }
             $ids[] = $id;
         }
 
-        // 2. Score them: add up how often each query word appears in the doc
-        $results = [];
+        // 2. Score every match, but KEEP only the best $limit in a min-heap        // NEW
+        $heap = new \SplMinHeap(); // smallest item always on top = the weakest of our top 10
         foreach ($ids as $id) {
             $score = 0;
             foreach ($words as $word) {
                 $score += $this->index[$word][$id];
             }
-            $results[] = ["id" => $id, "text" => $this->docs[$id], "score" => $score];
+
+            if ($heap->count() < $limit) {
+                $heap->insert([$score, -$id]); // not full yet: just add it
+            } elseif ($score > $heap->top()[0]) {
+                $heap->extract(); // kick out the weakest...
+                $heap->insert([$score, -$id]); // ...and put the better one in
+            }
         }
 
-        // 3. Highest score first
-        usort($results, fn($a, $b) => $b["score"] <=> $a["score"]);
+        // 3. Empty the heap: it comes out weakest first, so reverse it            // NEW
+        $results = [];
+        while (!$heap->isEmpty()) {
+            [$score, $negId] = $heap->extract();
+            $results[] = ["id" => -$negId, "text" => $this->docs[-$negId], "score" => $score];
+        }
 
-        return $results;
+        return ["total" => count($ids), "results" => array_reverse($results)];
     }
 }

@@ -14,7 +14,7 @@ use Symfony\Component\Console\Output\OutputInterface;
 #[AsCommand(name: "app:search", description: "Search the index")]
 class SearchCommand extends Command
 {
-    // NEW: vocabulary for fake headlines
+    // Vocabulary for fake headlines
     private const WORDS = [
         "bitcoin",
         "ethereum",
@@ -58,27 +58,22 @@ class SearchCommand extends Command
 
     public function __construct(private InvertedIndex $index, private Tokenizer $tokenizer)
     {
-        // NEW: the brute-force scan needs it too
         parent::__construct();
     }
 
     protected function configure(): void
     {
-        $this->addArgument("query", InputArgument::REQUIRED)->addOption(
-            "docs",
-            null,
-            InputOption::VALUE_REQUIRED,
-            "How many docs to generate",
-            100000,
-        ); // NEW
+        $this->addArgument("query", InputArgument::REQUIRED)
+            ->addOption("docs", null, InputOption::VALUE_REQUIRED, "How many docs to generate", 100000)
+            ->addOption("limit", null, InputOption::VALUE_REQUIRED, "How many top results to show", 10); // NEW
     }
 
     protected function execute(InputInterface $input, OutputInterface $output): int
     {
         $query = $input->getArgument("query");
-        $docs = $this->generateDocs((int) $input->getOption("docs")); // NEW
+        $docs = $this->generateDocs((int) $input->getOption("docs"));
 
-        // 1. Build the index once (Google does this ahead of time, not per search)   // NEW
+        // 1. Build the index once (Google does this ahead of time, not per search)
         $start = hrtime(true);
         foreach ($docs as $id => $text) {
             $this->index->add($id, $text);
@@ -87,28 +82,28 @@ class SearchCommand extends Command
 
         // 2. Search with the index
         $start = hrtime(true);
-        $results = $this->index->search($query);
+        $data = $this->index->search($query, (int) $input->getOption("limit")); // NEW: returns total + top results
         $indexMs = (hrtime(true) - $start) / 1e6;
 
-        // 3. Brute force: read EVERY doc, like SQL LIKE '%...%' does              // NEW
+        // 3. Brute force: read EVERY doc, like SQL LIKE '%...%' does
         $start = hrtime(true);
         $scanCount = $this->bruteForce($docs, $query);
         $scanMs = (hrtime(true) - $start) / 1e6;
 
-        foreach (array_slice($results, 0, 5) as $r) {
-            // NEW: top 5 only
+        foreach ($data["results"] as $r) {
+            // NEW: already only the top results
             $output->writeln("#{$r["id"]}  ({$r["score"]})  {$r["text"]}");
         }
         $output->writeln("");
         $output->writeln(sprintf("Docs:        %d (index built in %.0f ms)", count($docs), $buildMs));
-        $output->writeln(sprintf("Index:       %d results in %.4f ms", count($results), $indexMs));
+        $output->writeln(sprintf("Index:       %d results in %.4f ms", $data["total"], $indexMs)); // NEW: total
         $output->writeln(sprintf("Brute force: %d results in %.4f ms", $scanCount, $scanMs));
         $output->writeln(sprintf("Index is %.0fx faster", $scanMs / max($indexMs, 0.0001)));
 
         return Command::SUCCESS;
     }
 
-    /** NEW: random 6–10 word headlines; same seed = same docs every run */
+    /** Random 6–10 word headlines; same seed = same docs every run */
     private function generateDocs(int $count): array
     {
         mt_srand(42);
@@ -123,7 +118,7 @@ class SearchCommand extends Command
         return $docs;
     }
 
-    /** NEW: no index, so check every single doc for every query word */
+    /** No index: check every single doc for every query word */
     private function bruteForce(array $docs, string $query): int
     {
         $words = $this->tokenizer->tokenize($query);
@@ -133,9 +128,7 @@ class SearchCommand extends Command
 
         $count = 0;
         foreach ($docs as $text) {
-            $docWords = $this->tokenizer->tokenize($text);
-            if (!array_diff($words, $docWords)) {
-                // every query word is in this doc
+            if (!array_diff($words, $this->tokenizer->tokenize($text))) {
                 $count++;
             }
         }
