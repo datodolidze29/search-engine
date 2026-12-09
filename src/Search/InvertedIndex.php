@@ -39,6 +39,41 @@ final class InvertedIndex
         $this->vocab = null;
     }
 
+    /** NEW: write the whole index to disk */
+    public function save(string $path): void
+    {
+        if (!is_dir(dirname($path))) {
+            mkdir(dirname($path), 0777, true);
+        }
+
+        $data = serialize([$this->index, $this->docs, $this->lengths, $this->totalLength]);
+
+        // Write to a temp file, then rename: rename is atomic, so a crash mid-write
+        // can never leave a half-written index behind
+        $tmp = $path . ".tmp";
+        file_put_contents($tmp, $data);
+        rename($tmp, $path);
+    }
+
+    /** NEW: read an index saved by save() */
+    public function load(string $path): void
+    {
+        // allowed_classes => false: never build objects from file data (classic PHP security hole)
+        $data = unserialize((string) file_get_contents($path), ["allowed_classes" => false]);
+        if (!is_array($data) || count($data) !== 4) {
+            throw new \RuntimeException("Corrupt index file: $path");
+        }
+
+        [$this->index, $this->docs, $this->lengths, $this->totalLength] = $data;
+        $this->vocab = null;
+    }
+
+    /** NEW: build lazy structures BEFORE forking, so every worker shares them instead of building its own */
+    public function warmUp(): void
+    {
+        $this->vocabulary();
+    }
+
     private function idf(string $word): float
     {
         $n = count($this->docs);
@@ -123,7 +158,6 @@ final class InvertedIndex
         $corrections = [];
         $last = array_pop($words);
 
-        // Finished words: exact match, or the closest correction
         $groups = [];
         foreach ($words as $word) {
             if (!isset($this->index[$word])) {
@@ -137,7 +171,6 @@ final class InvertedIndex
             $groups[] = [$word];
         }
 
-        // Last word: prefix first; if nothing starts with it, treat it as a typo
         $expanded = $this->expandPrefix($last);
         if (!$expanded) {
             $fixed = $this->correct($last);
@@ -161,11 +194,8 @@ final class InvertedIndex
 
         // 1. Candidates = every doc in the rarest group
         if (count($groups[0]) === 1) {
-            // NEW: one word = reuse its existing list. PHP arrays are copy-on-write,
-            // so this costs nothing until someone modifies it (we never do)
-            $candidates = $this->index[$groups[0][0]];
+            $candidates = $this->index[$groups[0][0]]; // copy-on-write: free
         } else {
-            // Several words (a prefix like "b"): merge their lists, keys remove duplicates
             $candidates = [];
             foreach ($groups[0] as $word) {
                 foreach ($this->index[$word] as $id => $_) {
@@ -174,7 +204,7 @@ final class InvertedIndex
             }
         }
 
-        // 2. Keep candidates that hit every group (only keys are read, so values don't matter)
+        // 2. Keep candidates that hit every group
         $ids = [];
         foreach ($candidates as $id => $_) {
             foreach ($groups as $group) {
